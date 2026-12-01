@@ -891,7 +891,7 @@
   }
 
   // ---------- Start ----------
-  const APP_VERSION = '1.5.2';
+  const APP_VERSION = '1.5.3';
   async function init() {
     await loadSettings();
     await loadTemplate();

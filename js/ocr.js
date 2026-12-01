@@ -247,21 +247,48 @@ Parken: mit ausgewiesener 19 % MwSt -> "neben19", sonst "neben0". Porto -> "nebe
   const AMT = /(\d{1,3}(?:[.\s]\d{3})*[,.]\d{2})(?!\d)/g;
 
   // Alle Geldbeträge einer Zeile – Datum, Uhrzeit, Prozentwerte und lange Zahlenketten werden vorher entfernt
-  function rawAmounts(l) {
+  // Vorverarbeitung: Prozentzeichen, die Vision in eine eigene Zeile setzt, wieder an die Zahl hängen
+  function prep(text) {
+    return String(text || '').replace(/(\d+[,.]\d+)\s*\r?\n\s*(%|v\.?\s?h\.?)/gi, '$1 %');
+  }
+  // Alle Geldbeträge einer Zeile mit Kennzeichen, ob EUR/€ direkt dabeisteht.
+  // Datum, Uhrzeit, Prozentwerte und lange Zahlenketten werden vorher entfernt.
+  function tagAmounts(l) {
     const t = String(l)
       .replace(/\d{1,2}\s?[.\/]\s?\d{1,2}\s?[.\/]\s?\d{2,4}/g, ' ')   // 30.11.26 / 30.11.2026
       .replace(/\d{1,2}:\d{2}(?::\d{2})?/g, ' ')                       // 13:12
-      .replace(/\d+[,.]\d+\s?%/g, ' ');                                // 19,00 %
-    return [...t.matchAll(/(?<![\d\/\-.,])(\d{1,3}(?:[.\s]\d{3})*[,.]\d{2})(?![\d]|[.,]\d)/g)].map((m) => toNum(m[1])).filter((n) => n != null && n > 0 && n < 10000);
+      .replace(/\d+(?:[,.]\d+)?\s?(%|v\.?\s?h\.?)/gi, ' ');           // 19,00 % / 19%
+    const re = /(€|eur\b|euro\b)?\s?(?<![\d\/\-.,])(\d{1,3}(?:[.\s]\d{3})*[,.]\d{2})(?![\d]|[.,]\d)\s?(€|eur\b|euro\b)?/gi;
+    const out = [];
+    for (const m of t.matchAll(re)) {
+      const n = toNum(m[2]);
+      if (n != null && n > 0 && n < 10000) out.push({ n, cur: !!(m[1] || m[3]) });
+    }
+    return out;
+  }
+  const VAT_LIKE = new Set([5, 7, 10, 16, 19, 20, 21]);
+  const rawAmounts = (l) => tagAmounts(l).map((x) => x.n);
+  // bevorzugt Beträge mit EUR/€; ohne Währungszeichen nur, wenn sie nicht wie ein MwSt-Satz aussehen
+  function pick(list) {
+    const withCur = list.filter((x) => x.cur);
+    if (withCur.length) return withCur;
+    return list.filter((x) => !VAT_LIKE.has(x.n));
   }
   function amountCandidates(text) {
-    const lines = String(text || '').split(/\r?\n/);
+    const lines = prep(text).split(/\r?\n/);
     const seen = new Map();
-    for (const l of lines) { if (/(tel\b|tel\.|fax|netto|ust-?id|iban)/i.test(l)) continue; for (const n of rawAmounts(l)) seen.set(n, (seen.get(n) || 0) + 1); }
-    return [...seen.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0]).map((e) => e[0]).slice(0, 5);
+    for (const l of lines) {
+      if (/(tel\b|tel\.|fax|ust-?id|iban)/i.test(l)) continue;
+      for (const x of tagAmounts(l)) { const o = seen.get(x.n) || { c: 0, cur: false }; o.c++; o.cur = o.cur || x.cur; seen.set(x.n, o); }
+    }
+    return [...seen.entries()]
+      .filter(([n, o]) => o.cur || !VAT_LIKE.has(n))
+      .sort((a, b) => (b[1].cur - a[1].cur) || (b[1].c - a[1].c) || (b[0] - a[0]))
+      .map((e) => e[0]).slice(0, 5);
   }
 
   function parseReceiptText(text) {
+    text = prep(text);
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const lower = text.toLowerCase();
     // Datum
@@ -273,22 +300,21 @@ Parken: mit ausgewiesener 19 % MwSt -> "neben19", sonst "neben0". Porto -> "nebe
     const strong = /(gesamt|summe|total|zu zahlen|zahlbetrag|endbetrag|rechnungsbetrag|bruttobetrag)/i;
     const weak = /(betrag|bar\b|ec-?karte|kartenzahlung|girocard|visa|mastercard|bezahlen)/i;
     const skip = /(mwst|mw\.?st|ust\b|ust\.|netto|steuer|rückgeld|rueckgeld|gegeben|tel\b|tel\.|fax|%)/i;
-    const amountsIn = (l) => rawAmounts(l);
     const findFor = (re) => {
       for (let i = 0; i < lines.length; i++) {
         if (!re.test(lines[i]) || /(netto|rückgeld|rueckgeld|gegeben)/i.test(lines[i]) || (skip.test(lines[i]) && !strong.test(lines[i]))) continue;
-        let a = amountsIn(lines[i]);
-        for (let j = 1; !a.length && j <= 3 && i + j < lines.length; j++) { if (re.test(lines[i + j]) || skip.test(lines[i + j])) break; a = amountsIn(lines[i + j]); }
-        if (a.length) return Math.max(...a);
+        let a = pick(tagAmounts(lines[i]));
+        for (let j = 1; !a.length && j <= 3 && i + j < lines.length; j++) { if (re.test(lines[i + j]) || skip.test(lines[i + j])) break; a = pick(tagAmounts(lines[i + j])); }
+        if (a.length) return Math.max(...a.map((x) => x.n));
       }
       return null;
     };
     let best = findFor(strong);
     if (best == null) best = findFor(weak);
     if (best == null) {
-      // häufigster Betrag (Summe steht meist mehrfach auf dem Beleg), bei Gleichstand der größere
-      const cnt = new Map();
-      for (const l of lines) if (!skip.test(l)) for (const n of amountsIn(l)) cnt.set(n, (cnt.get(n) || 0) + 1);
+      // häufigster Betrag mit EUR/€ (Summe steht meist mehrfach auf dem Beleg), bei Gleichstand der größere
+      const all = []; for (const l of lines) if (!skip.test(l)) all.push(...tagAmounts(l));
+      const cnt = new Map(); for (const x of pick(all)) cnt.set(x.n, (cnt.get(x.n) || 0) + 1);
       let top = null; for (const [n, c] of cnt) if (!top || c > top.c || (c === top.c && n > top.n)) top = { n, c };
       if (top) best = top.n;
     }
