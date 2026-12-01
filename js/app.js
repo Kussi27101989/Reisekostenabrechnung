@@ -38,7 +38,7 @@
   // ---------- Daten laden/speichern ----------
   async function loadSettings() {
     const s = (await DB.get('settings', 'profile')) || {};
-    S.settings = Object.assign({ name: '', costCenter: '', kmRate: 0.30, ocrMode: 'auto', apiKey: '', visionKey: '', aiModel: 'claude-haiku-5-5' }, s);
+    S.settings = Object.assign({ name: '', costCenter: '', kmRate: 0.30, ocrMode: 'auto', apiKey: '', geminiKey: '', geminiModel: '', visionKey: '', aiModel: 'claude-haiku-5-5' }, s);
   }
   const saveSettings = () => DB.put('settings', S.settings, 'profile');
 
@@ -277,15 +277,18 @@
     <h3>Texterkennung</h3>
     <div class="card form">
       <div class="field"><label>Modus</label><select id="sOcrSel">
-        ${[['auto', 'Automatisch (empfohlen)'], ['ai', 'Nur Claude-KI'], ['vision', 'Nur Google Vision'], ['offline', 'Nur offline auf dem Gerät'], ['manual', 'Aus – Daten von Hand eintragen']].map(([v, l]) => `<option value="${v}" ${s.ocrMode === v ? 'selected' : ''}>${l}</option>`).join('')}
+        ${[['auto', 'Automatisch (empfohlen)'], ['ai', 'Nur Claude-KI'], ['gemini', 'Nur Google Gemini'], ['vision', 'Nur Google Vision'], ['offline', 'Nur offline auf dem Gerät'], ['manual', 'Aus – Daten von Hand eintragen']].map(([v, l]) => `<option value="${v}" ${s.ocrMode === v ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
         <div class="hint">${{
-          auto: 'Nutzt der Reihe nach: Claude-KI (wenn Key) → Google Vision (wenn Key) → Offline-Erkennung auf dem Gerät.',
+          auto: 'Nutzt der Reihe nach, was eingerichtet ist: Claude → Gemini → Google Vision → Offline-Erkennung auf dem Gerät.',
+          gemini: 'Gemini liest Betrag, Datum, MwSt, Händler und Kategorie aus – wie Claude. Kostenloser Zugang möglich (Achtung: Google darf Daten im Gratis-Tarif auswerten).',
           ai: 'Claude liest Betrag, Datum, MwSt, Händler und Kategorie aus (ca. 1–2 Cent pro Beleg).',
           vision: 'Google Vision erkennt den Text sehr genau, auch bei schlechtem Licht. Betrag, Datum und Kategorie ermittelt die App daraus. 1.000 Bilder/Monat kostenlos.',
           offline: 'Tesseract direkt auf dem Gerät – ohne Internet, ohne Kosten, etwas ungenauer.',
           manual: 'Beleg wird nur fotografiert, du trägst Datum, Betrag und Kategorie selbst ein. Nichts verlässt das Gerät.',
         }[s.ocrMode] || ''}</div></div>
+      <div class="field"><label>Google Gemini API-Key</label><input type="password" id="sGKey" value="${h(s.geminiKey || '')}" placeholder="AIza…" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="hint">Key aus Google AI Studio (aistudio.google.com). ${localStorage.getItem('rk_gemini_model') ? 'Modell: ' + h(localStorage.getItem('rk_gemini_model')) + ' (automatisch gewählt)' : 'Das passende Modell wählt die App automatisch.'}</div></div>
       <div class="field"><label>Google Cloud Vision API-Key</label><input type="password" id="sVKey" value="${h(s.visionKey || '')}" placeholder="AIza…" autocomplete="off" autocapitalize="off" spellcheck="false">
         <div class="hint">Wird nur auf diesem Gerät gespeichert. Einrichtung: siehe README („Google Vision einrichten").</div></div>
       <div class="field"><label>Claude API-Key</label><input type="password" id="sKey" value="${h(s.apiKey)}" placeholder="sk-ant-…" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -294,7 +297,7 @@
         ${['claude-haiku-5-5', 'claude-sonnet-5-5'].map((m) => `<option value="${m}" ${s.aiModel === m ? 'selected' : ''}>${m === 'claude-haiku-5-5' ? 'Claude Haiku – schnell & günstig' : 'Claude Sonnet – genauer bei schwierigen Belegen'}</option>`).join('')}
         ${!['claude-haiku-5-5', 'claude-sonnet-5-5'].includes(s.aiModel) ? `<option value="${h(s.aiModel)}" selected>${h(s.aiModel)}</option>` : ''}
       </select></div>
-      <div class="field"><div class="btns"><button class="btn sm" data-act="test-ai">Claude testen</button><button class="btn sm" data-act="test-vision">Google Vision testen</button><button class="btn sm" data-act="warmup">Offline-Erkennung laden</button></div>
+      <div class="field"><div class="btns"><button class="btn sm" data-act="test-ai">Claude testen</button><button class="btn sm" data-act="test-gemini">Gemini testen</button><button class="btn sm" data-act="test-vision">Google Vision testen</button><button class="btn sm" data-act="warmup">Offline-Erkennung laden</button></div>
         <div class="hint" id="ocrStatus">Lädt die Offline-Texterkennung (ca. 15 MB) einmalig vor, damit sie auch ohne Netz funktioniert.</div></div>
     </div>
     <h3>Vorlage</h3>
@@ -407,9 +410,10 @@
     const r = await DB.get('receipts', id); if (!r) return;
     numbered(); const nr = (S.receipts.find((x) => x.id === id) || {}).belegNr || '';
     const cat = C[r.category];
+    const cands = r.rawText && window.OCR.amountCandidates ? window.OCR.amountCandidates(r.rawText) : [];
     const opt = (keys) => keys.map((k) => `<option value="${k}" ${r.category === k ? 'selected' : ''}>${C[k].nr} – ${h(C[k].label)}</option>`).join('');
     const vatTxt = (r.vat || []).length ? 'MwSt auf dem Beleg: ' + r.vat.map((v) => `${v.rate} %${v.gross ? ` (${num(v.gross)})` : ''}`).join(', ') : '';
-    const engine = r.engine ? `<span class="chip ${r.engine === 'KI' ? 'ai' : ''}">${h(r.engine === 'manuell' ? 'manuelle Eingabe' : r.engine)}${r.confidence != null ? ` · ${Math.round(r.confidence * 100)} %` : ''}</span>` : '';
+    const engine = r.engine ? `<span class="chip ${r.engine === 'KI' || r.engine === 'Gemini' ? 'ai' : ''}">${h(r.engine === 'manuell' ? 'manuelle Eingabe' : r.engine)}${r.confidence != null ? ` · ${Math.round(r.confidence * 100)} %` : ''}</span>` : '';
     let hotelHint = '';
     if (r.category === 'uebernachtung' && r.hotel && r.hotel.breakfast_included && r.hotel.checkin && r.hotel.checkout) {
       hotelHint = `<div class="notice warn"><div>Frühstück ist in der Hotelrechnung enthalten → die Verpflegungspauschale muss an den Folgetagen um 20 % gekürzt werden.<div style="margin-top:8px"><button class="btn sm" data-act="breakfast" data-id="${r.id}">Frühstück ${fmtDate(r.hotel.checkin)} – ${fmtDate(r.hotel.checkout)} kürzen</button></div></div></div>`;
@@ -430,6 +434,7 @@
         <div class="field"><label>Kurzbeschreibung (erscheint in der Excel)</label><input type="text" id="rText" maxlength="25" value="${h(r.text || '')}" placeholder="z. B. Hotel 2 Nächte"></div>
         <div class="field"><div class="cols"><div><label>Betrag brutto</label><input type="text" id="rAmount" inputmode="decimal" value="${numIn(r.amount)}" placeholder="0,00"></div>
           <div><label>Währung</label><select id="rCur">${[...new Set([...CURRENCIES, r.currency || 'EUR'])].map((c) => `<option ${c === (r.currency || 'EUR') ? 'selected' : ''}>${c}</option>`).join('')}</select></div></div></div>
+        ${cands.length ? `<div class="field"><label>Auf dem Beleg gefunden – antippen zum Übernehmen</label><div class="row" style="gap:6px;flex-wrap:wrap">${cands.map((n) => `<button type="button" class="chip" data-pick="${n}" style="border:0;cursor:pointer;font-size:14px;padding:6px 12px">${num(n)} €</button>`).join('')}</div></div>` : ''}
         <div class="field" id="fxRow" ${!r.currency || r.currency === 'EUR' ? 'hidden' : ''}><div class="cols"><div><label>Kurs: 1 EUR =</label><input type="text" id="rRate" inputmode="decimal" value="${numIn(r.rate)}" placeholder="z. B. 0,94"></div>
           <div><label>Betrag in EUR</label><input type="text" id="rEur" inputmode="decimal" value="${numIn(r.amountEur)}" placeholder="0,00"></div></div>
           <div class="hint">Kurs eingeben oder den Euro-Betrag direkt aus der Kreditkartenabrechnung übernehmen.</div></div>
@@ -450,6 +455,7 @@
       if (a != null && rate) $('#rEur', sh).value = numIn(a / rate);
     };
     cur.onchange = () => { $('#fxRow', sh).hidden = cur.value === 'EUR'; recalcEur(); };
+    sh.querySelectorAll('[data-pick]').forEach((b) => { b.onclick = () => { $('#rAmount', sh).value = numIn(+b.dataset.pick); recalcEur(); }; });
     $('#rRate', sh).oninput = recalcEur; $('#rAmount', sh).oninput = recalcEur;
     catSel.onchange = () => { $('#literRow', sh).hidden = !C[catSel.value].liter; $('#bewRow', sh).hidden = catSel.value !== 'bewirtung'; };
   }
@@ -731,6 +737,7 @@
     bind('#sName', 'name', (x) => x.trim()); bind('#sCost', 'costCenter', (x) => x.trim());
     bind('#sKm', 'kmRate', (x) => parseNum(x) || 0.30); bind('#sKey', 'apiKey', (x) => x.trim()); bind('#sModel', 'aiModel');
     bind('#sOcrSel', 'ocrMode'); bind('#sVKey', 'visionKey', (x) => x.trim());
+    const gk = $('#sGKey', v); if (gk) gk.onchange = async () => { S.settings.geminiKey = gk.value.trim(); localStorage.removeItem('rk_gemini_model'); await saveSettings(); render(); };
     if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then((e) => { const el = $('#storeInfo'); if (el) el.textContent = `Alle Daten liegen nur auf diesem Gerät · belegt ca. ${(e.usage / 1048576).toFixed(1)} MB`; });
   }
 
@@ -745,6 +752,19 @@
       const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
       const res = await OCR.recognizeAI([blob], S.settings);
       st.innerHTML = `✅ KI-Erkennung funktioniert: ${h(res.merchant || '')} · ${res.total_gross != null ? eur(res.total_gross) : '?'} · ${fmtDate(res.date)} · ${h(C[res.category].short)}`;
+    } catch (e) { st.innerHTML = `❌ ${h(e.message)}`; }
+  }
+  async function testGemini() {
+    const st = $('#ocrStatus');
+    if (!S.settings.geminiKey) { toast('Bitte zuerst den Gemini-Key eintragen'); return; }
+    st.innerHTML = '<span class="spin"></span> Teste Gemini …';
+    try {
+      const c = document.createElement('canvas'); c.width = 420; c.height = 230; const x = c.getContext('2d');
+      x.fillStyle = '#fff'; x.fillRect(0, 0, 420, 230); x.fillStyle = '#000'; x.font = '22px monospace';
+      ['PARKHAUS DOM KOELN', 'Datum: 12.03.2026', 'Parkgebuehr', 'inkl. 19% MwSt 1,04', 'SUMME EUR   6,50'].forEach((t, i) => x.fillText(t, 20, 38 + i * 40));
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
+      const res = await OCR.recognizeGemini([blob], S.settings);
+      st.innerHTML = `✅ Gemini (${h(res.model)}) funktioniert: ${h(res.merchant || '')} · ${res.total_gross != null ? eur(res.total_gross) : '?'} · ${fmtDate(res.date) || 'kein Datum'} · ${h(C[res.category].short)}`;
     } catch (e) { st.innerHTML = `❌ ${h(e.message)}`; }
   }
   async function testVision() {
@@ -778,7 +798,7 @@
   async function backup() {
     toast('Backup wird erstellt …');
     const zip = new JSZip();
-    const settings = Object.assign({}, S.settings, { apiKey: '', visionKey: '' });
+    const settings = Object.assign({}, S.settings, { apiKey: '', geminiKey: '', visionKey: '' });
     const months = {}; for (const k of await DB.keys('months')) months[k] = await DB.get('months', k);
     const receipts = await DB.all('receipts');
     zip.file('daten.json', JSON.stringify({ app: 'reisekosten-rb003', version: APP_VERSION, created: new Date().toISOString(), settings, months, receipts }, null, 1));
@@ -795,9 +815,9 @@
       const zip = await JSZip.loadAsync(await file.arrayBuffer());
       const j = JSON.parse(await zip.file('daten.json').async('string'));
       if (j.app !== 'reisekosten-rb003') throw new Error('Keine Reisekosten-Sicherung');
-      const key = S.settings.apiKey, vkey = S.settings.visionKey; const tpl = await DB.get('settings', 'template');
+      const key = S.settings.apiKey, vkey = S.settings.visionKey, gkey = S.settings.geminiKey; const tpl = await DB.get('settings', 'template');
       await DB.clearAll();
-      await DB.put('settings', Object.assign({}, j.settings, { apiKey: key, visionKey: vkey }), 'profile'); if (tpl) await DB.put('settings', tpl, 'template');
+      await DB.put('settings', Object.assign({}, j.settings, { apiKey: key, visionKey: vkey, geminiKey: gkey }), 'profile'); if (tpl) await DB.put('settings', tpl, 'template');
       for (const [k, m] of Object.entries(j.months || {})) await DB.put('months', m, k);
       for (const r of j.receipts || []) await DB.put('receipts', r);
       for (const name of Object.keys(zip.files).filter((n) => n.startsWith('bilder/') && !zip.files[n].dir)) {
@@ -847,6 +867,7 @@
         case 'breakfast': markBreakfast(id); break;
         case 'test-ai': testAI(); break;
         case 'test-vision': testVision(); break;
+        case 'test-gemini': testGemini(); break;
         case 'warmup': warmup(); break;
         case 'tpl-load': $('#fileTemplate').click(); break;
         case 'tpl-reset': DB.del('settings', 'template').then(loadTemplate).then(() => { render(); toast('Integrierte Vorlage aktiv'); }); break;
@@ -870,7 +891,7 @@
   }
 
   // ---------- Start ----------
-  const APP_VERSION = '1.4.0';
+  const APP_VERSION = '1.5.2';
   async function init() {
     await loadSettings();
     await loadTemplate();
