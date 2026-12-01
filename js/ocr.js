@@ -118,6 +118,49 @@ Parken: mit ausgewiesener 19 % MwSt -> "neben19", sonst "neben0". Porto -> "nebe
     return normalize({ ...r, engine: 'KI' });
   }
 
+  // ---------- Google Gemini (KI-Erkennung wie Claude) ----------
+  const GEM = 'https://generativelanguage.googleapis.com/v1beta/';
+  // Neuestes passendes Flash-Modell automatisch ermitteln (Modellnamen ändern sich bei Google häufig)
+  async function pickGeminiModel(key) {
+    const cached = localStorage.getItem('rk_gemini_model');
+    if (cached) return cached;
+    const res = await fetch(GEM + 'models?pageSize=200&key=' + encodeURIComponent(key));
+    let j = null; try { j = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok) throw new Error('Gemini: Modellliste nicht abrufbar (HTTP ' + res.status + (j && j.error ? ': ' + j.error.message : '') + ')');
+    const ok = (j.models || []).filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => m.name.replace(/^models\//, ''))
+      .filter((n) => /^gemini-[\d.]+-flash/.test(n) && !/(tts|image|audio|live|embedding|exp|preview|thinking|8b)/.test(n));
+    const ver = (n) => parseFloat((/gemini-([\d.]+)/.exec(n) || [0, 0])[1]);
+    ok.sort((a, b) => ver(b) - ver(a) || (/lite/.test(a) - /lite/.test(b)) || a.length - b.length);
+    const pick = ok[0] || 'gemini-flash-latest';
+    localStorage.setItem('rk_gemini_model', pick);
+    return pick;
+  }
+  async function recognizeGemini(blobs, settings) {
+    if (!settings.geminiKey) throw new Error('Kein Gemini-API-Key hinterlegt');
+    const model = settings.geminiModel || await pickGeminiModel(settings.geminiKey);
+    const parts = [];
+    for (const b of blobs.slice(0, 4)) parts.push({ inline_data: { mime_type: 'image/jpeg', data: await blobToBase64(b) } });
+    parts.push({ text: buildPrompt() });
+    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 60000);
+    let res;
+    try {
+      res = await fetch(GEM + 'models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(settings.geminiKey), {
+        method: 'POST', signal: ctrl.signal, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { temperature: 0, responseMimeType: 'application/json' } }),
+      });
+    } finally { clearTimeout(to); }
+    let j = null; try { j = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok) {
+      if (res.status === 404) localStorage.removeItem('rk_gemini_model'); // Modell nicht mehr verfügbar -> beim nächsten Mal neu wählen
+      throw new Error('Gemini fehlgeschlagen (HTTP ' + res.status + (j && j.error && j.error.message ? ': ' + j.error.message : '') + ')');
+    }
+    const text = ((j.candidates || [])[0] || {}).content ? j.candidates[0].content.parts.map((p) => p.text || '').join('') : '';
+    const m = /\{[\s\S]*\}/.exec(text);
+    if (!m) throw new Error('Gemini-Antwort enthielt kein JSON');
+    return normalize({ ...JSON.parse(m[0]), engine: 'Gemini', model });
+  }
+
   // ---------- Google Cloud Vision (Texterkennung in der Cloud) ----------
   async function recognizeVision(blobs, settings) {
     if (!settings.visionKey) throw new Error('Kein Google-Vision-API-Key hinterlegt');
@@ -203,23 +246,52 @@ Parken: mit ausgewiesener 19 % MwSt -> "neben19", sonst "neben0". Porto -> "nebe
   }
   const AMT = /(\d{1,3}(?:[.\s]\d{3})*[,.]\d{2})(?!\d)/g;
 
+  // Alle Geldbeträge einer Zeile – Datum, Uhrzeit, Prozentwerte und lange Zahlenketten werden vorher entfernt
+  function rawAmounts(l) {
+    const t = String(l)
+      .replace(/\d{1,2}\s?[.\/]\s?\d{1,2}\s?[.\/]\s?\d{2,4}/g, ' ')   // 30.11.26 / 30.11.2026
+      .replace(/\d{1,2}:\d{2}(?::\d{2})?/g, ' ')                       // 13:12
+      .replace(/\d+[,.]\d+\s?%/g, ' ');                                // 19,00 %
+    return [...t.matchAll(/(?<![\d\/\-.,])(\d{1,3}(?:[.\s]\d{3})*[,.]\d{2})(?![\d]|[.,]\d)/g)].map((m) => toNum(m[1])).filter((n) => n != null && n > 0 && n < 10000);
+  }
+  function amountCandidates(text) {
+    const lines = String(text || '').split(/\r?\n/);
+    const seen = new Map();
+    for (const l of lines) { if (/(tel\b|tel\.|fax|netto|ust-?id|iban)/i.test(l)) continue; for (const n of rawAmounts(l)) seen.set(n, (seen.get(n) || 0) + 1); }
+    return [...seen.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0]).map((e) => e[0]).slice(0, 5);
+  }
+
   function parseReceiptText(text) {
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const lower = text.toLowerCase();
     // Datum
     let date = null;
-    const dm = /(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{2,4})/.exec(text);
+    const dm = /(?<!\d)(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4}|\d{2})(?!\d)/.exec(text);
     if (dm) { let y = +dm[3]; if (y < 100) y += 2000; const mo = +dm[2], d = +dm[1]; if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) date = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`; }
-    // Betrag: Zeilen mit Schlüsselwörtern bevorzugen, sonst größter Betrag
-    const key = /(summe|gesamt|total|zu zahlen|zahlbetrag|endbetrag|betrag|bar|ec-?karte|kartenzahlung|visa|mastercard)/i;
-    let best = null;
-    for (const l of lines) {
-      if (key.test(l) && !/(mwst|ust|netto|steuer|rückgeld|gegeben)/i.test(l)) {
-        const all = [...l.matchAll(AMT)].map((m) => toNum(m[1])).filter((n) => n != null);
-        if (all.length) { const v = Math.max(...all); if (!best || /summe|gesamt|total|zu zahlen/i.test(l)) best = v; }
+    // Betrag: Prozentwerte (19,00 %), MwSt-/Rückgeld-Zeilen, Telefon-/Faxnummern ignorieren.
+    // Schlüsselwort-Zeile mit Betrag in derselben Zeile ODER in den nächsten Zeilen (Vision trennt Spalten oft).
+    const strong = /(gesamt|summe|total|zu zahlen|zahlbetrag|endbetrag|rechnungsbetrag|bruttobetrag)/i;
+    const weak = /(betrag|bar\b|ec-?karte|kartenzahlung|girocard|visa|mastercard|bezahlen)/i;
+    const skip = /(mwst|mw\.?st|ust\b|ust\.|netto|steuer|rückgeld|rueckgeld|gegeben|tel\b|tel\.|fax|%)/i;
+    const amountsIn = (l) => rawAmounts(l);
+    const findFor = (re) => {
+      for (let i = 0; i < lines.length; i++) {
+        if (!re.test(lines[i]) || /(netto|rückgeld|rueckgeld|gegeben)/i.test(lines[i]) || (skip.test(lines[i]) && !strong.test(lines[i]))) continue;
+        let a = amountsIn(lines[i]);
+        for (let j = 1; !a.length && j <= 3 && i + j < lines.length; j++) { if (re.test(lines[i + j]) || skip.test(lines[i + j])) break; a = amountsIn(lines[i + j]); }
+        if (a.length) return Math.max(...a);
       }
+      return null;
+    };
+    let best = findFor(strong);
+    if (best == null) best = findFor(weak);
+    if (best == null) {
+      // häufigster Betrag (Summe steht meist mehrfach auf dem Beleg), bei Gleichstand der größere
+      const cnt = new Map();
+      for (const l of lines) if (!skip.test(l)) for (const n of amountsIn(l)) cnt.set(n, (cnt.get(n) || 0) + 1);
+      let top = null; for (const [n, c] of cnt) if (!top || c > top.c || (c === top.c && n > top.n)) top = { n, c };
+      if (top) best = top.n;
     }
-    if (best == null) { const all = [...text.matchAll(AMT)].map((m) => toNum(m[1])).filter((n) => n != null && n < 10000); if (all.length) best = Math.max(...all); }
     // MwSt
     const vat = [];
     if (/19[,.]?0?0?\s?%/.test(text)) vat.push({ rate: 19, gross: null });
@@ -260,13 +332,14 @@ Parken: mit ausgewiesener 19 % MwSt -> "neben19", sonst "neben0". Porto -> "nebe
     const online = navigator.onLine !== false;
     const chain = [];
     if (mode === 'ai') chain.push('ai');
+    else if (mode === 'gemini') chain.push('gemini');
     else if (mode === 'vision') chain.push('vision');
     else if (mode === 'offline') chain.push('offline');
-    else { if (settings.apiKey && online) chain.push('ai'); if (settings.visionKey && online) chain.push('vision'); chain.push('offline'); }
+    else { if (settings.apiKey && online) chain.push('ai'); if (settings.geminiKey && online) chain.push('gemini'); if (settings.visionKey && online) chain.push('vision'); chain.push('offline'); }
     const warn = [];
     for (let i = 0; i < chain.length; i++) {
       try {
-        const r = chain[i] === 'ai' ? await recognizeAI(blobs, settings) : chain[i] === 'vision' ? await recognizeVision(blobs, settings) : await recognizeOffline(blobs, onProgress);
+        const r = chain[i] === 'ai' ? await recognizeAI(blobs, settings) : chain[i] === 'gemini' ? await recognizeGemini(blobs, settings) : chain[i] === 'vision' ? await recognizeVision(blobs, settings) : await recognizeOffline(blobs, onProgress);
         if (warn.length) r.warning = warn.join(' · ') + ' – ' + r.engine + ' verwendet';
         return r;
       } catch (e) {
@@ -278,5 +351,5 @@ Parken: mit ausgewiesener 19 % MwSt -> "neben19", sonst "neben0". Porto -> "nebe
 
   async function warmupOffline(onProgress) { await getWorker(onProgress); await ensurePdfjs(); }
 
-  window.OCR = { fileToImages, recognize, recognizeAI, recognizeVision, recognizeOffline, parseReceiptText, warmupOffline, blobToBase64 };
+  window.OCR = { fileToImages, recognize, recognizeAI, recognizeGemini, pickGeminiModel, recognizeVision, recognizeOffline, parseReceiptText, amountCandidates, warmupOffline, blobToBase64 };
 })();
